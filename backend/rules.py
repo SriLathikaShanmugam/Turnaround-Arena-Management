@@ -31,16 +31,24 @@ def validate(c, e):
     if not any(d + td(hours=lay["open"]) <= s and f <= d + td(hours=lay["close"]) for d in (day, day - td(days=1))):
         raise Bad("Outside the space's opening hours")
 
-def clashes(c, e):
-    """Compare with approved events only: they are the ones that reserve."""
+def clashes(c, e, viewer=None):
+    """Approved events reserve space. For a preview, also check visible requests."""
     space = lambda i: c.execute("select space_id from layouts where id=?", (i,)).fetchone()[0]
-    others = [dict(r) for r in c.execute("select * from events where status='Approved' and id!=?", (e.get("id", 0),))]
+    if viewer is None:
+        others = [dict(r) for r in c.execute("select * from events where status='Approved' and id!=?", (e.get("id", 0),))]
+    else:
+        # Staff can see all requests; organisers can see only their own unconfirmed ones.
+        others = [dict(r) for r in c.execute(
+            """select * from events where id!=? and (status='Approved' or
+               (status in ('Draft','Submitted','Changes Requested') and (? or owner=?)))""",
+            (e.get("id", 0), viewer["role"] in ("admin", "ops"), viewer["id"]))]
     mine, found = windows(e), []
     if not c.execute("select active from spaces where id=?", (space(e["layout_id"]),)).fetchone()[0]:
         found.append("This space is inactive")
     for o in others:
         if space(o["layout_id"]) == space(e["layout_id"]):
-            found += [f"Space already booked from {b[0]:%d %b %H:%M} to {b[1]:%d %b %H:%M}"
+            label = "Space already booked" if o["status"] == "Approved" else f"Space requested ({o['status']})"
+            found += [f"{label} from {b[0]:%d %b %H:%M} to {b[1]:%d %b %H:%M}"
                       for b in windows(o) if any(overlap(a, b) for a in mine)]
     for m in c.execute("select * from maintenance where status in ('Scheduled','In Progress')").fetchall():
         period = (datetime.fromisoformat(m["start"]), datetime.fromisoformat(m["end"]))
@@ -59,7 +67,7 @@ def clashes(c, e):
                 found.append(f"{r['name']}: need {qty}, only {r['qty']-peak} free on {a[0]:%d %b}")
     return found
 
-def next_slots(c, e, limit=3):
+def next_slots(c, e, limit=3, viewer=None):
     s, f = datetime.fromisoformat(e["start"]), datetime.fromisoformat(e["end"])
     out = []
     for i in range(1, 673):  # 30-minute steps, 14 days
@@ -67,7 +75,7 @@ def next_slots(c, e, limit=3):
         t = {**e, "start": (s+shift).isoformat(timespec="minutes"), "end": (f+shift).isoformat(timespec="minutes")}
         try: validate(c, t)
         except Bad: continue
-        if not clashes(c, t):
+        if not clashes(c, t, viewer):
             out.append(t["start"])
             if len(out) == limit: break
     return out
@@ -76,7 +84,7 @@ def estimate(attendance):
     """Rule-of-thumb suggestion, keyed by resource id. A person can change it."""
     return {1: ceil(attendance/150), 2: ceil(attendance/400), 3: ceil(attendance/1000), 4: 2 if attendance > 1000 else 1}
 
-def alternatives(c, e):
+def alternatives(c, e, viewer=None):
     """Other spaces that fit the crowd and are free on every date."""
     mine = c.execute("select space_id from layouts where id=?", (e["layout_id"],)).fetchone()[0]
     out = []
@@ -84,7 +92,7 @@ def alternatives(c, e):
         t = {**e, "layout_id": l["id"]}
         try: validate(c, t)
         except Bad: continue
-        if not clashes(c, t): out.append(f"{l['space']} ({l['name']})")
+        if not clashes(c, t, viewer): out.append(f"{l['space']} ({l['name']})")
     return out
 
 def dashboard(c):

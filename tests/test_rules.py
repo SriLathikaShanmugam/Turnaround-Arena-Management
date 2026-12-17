@@ -93,6 +93,71 @@ class Rules(unittest.TestCase):
         self.assertIn("'=1+1", self.call("/api/report", q, self.ops)["csv"])
         self.fails(403, lambda: self.call("/api/report", q))
 
+    def test_draft_clash_is_warned_without_rescheduling(self):
+        body = dict(title="First event", layout_id=1, attendance=100,
+                    start="2027-01-10T10:00", end="2027-01-10T12:00",
+                    setup=30, teardown=30, weeks=1, needs={})
+        a = self.call("/api/events", body)
+        # Another seating layout in the SAME space must still overlap.
+        b = self.call("/api/events", {**body, "title": "Second event", "layout_id": 2})
+        path = f"/api/events/{b['id']}/check"
+        result = self.call(path, {})
+        self.assertFalse(result["clashes"])  # a draft does not reserve
+        self.assertTrue(result["potential_clashes"])
+        self.assertIn("Draft", result["potential_clashes"][0])
+        self.assertEqual(result["slots"][0], "2027-01-10T13:00")
+        saved = app.load(self.c, b["id"])
+        self.assertEqual((saved["start"], saved["end"]), (body["start"], body["end"]))
+        self.assertEqual((a["start"], a["end"]), (body["start"], body["end"]))
+        self.call(f"/api/events/{a['id']}/submit", {})
+        self.assertIn("Submitted", self.call(path, {})["potential_clashes"][0])
+        self.approve(a["id"])
+        result = self.call(path, {})
+        self.assertTrue(result["clashes"])
+        self.assertFalse(result["potential_clashes"])
+        self.call(f"/api/events/{b['id']}/submit", {})
+        self.fails(409, lambda: self.approve(b["id"]))
+
+    def test_nonoverlapping_requests_and_self_check(self):
+        a = self.make(setup=0, teardown=0)
+        b = self.make(layout_id=3, setup=0, teardown=0)
+        c = self.make(start="2027-01-10T20:00", end="2027-01-10T22:00", setup=0, teardown=0)
+        for i in (a, b, c):
+            result = self.call(f"/api/events/{i}/check", {})
+            self.assertFalse(result["clashes"])
+            self.assertFalse(result["potential_clashes"])
+
+    def test_unconfirmed_shared_resource_and_cancel(self):
+        a = self.make(needs={1: 150}, weeks=2)
+        b = self.make(layout_id=3, start="2027-01-17T18:30", end="2027-01-17T20:00", needs={1: 100})
+        path = f"/api/events/{b}/check"
+        self.assertTrue(any("Security staff" in msg for msg in self.call(path, {})["potential_clashes"]))
+        self.call(f"/api/events/{a}/cancel", {})
+        self.assertFalse(self.call(path, {})["potential_clashes"])
+
+    def test_tentative_requests_respect_visibility(self):
+        self.make()
+        other_id = self.c.execute("insert into users(email,pw,role) values(?,?,?)",
+                                  ("other@demo.com", db.hash_pw("demo1234"), "organiser")).lastrowid
+        other = {"id": other_id, "role": "organiser"}
+        body = dict(title="Private draft", layout_id=1, attendance=100,
+                    start="2027-01-10T18:00", end="2027-01-10T20:00",
+                    setup=60, teardown=60, weeks=1, needs={})
+        b = self.call("/api/events", body, other)
+        path = f"/api/events/{b['id']}/check"
+        self.assertFalse(self.call(path, {}, other)["potential_clashes"])
+        self.assertTrue(self.call(path, {}, self.ops)["potential_clashes"])
+
+    def test_edit_retains_exact_venue_time(self):
+        body = dict(title="Overnight", layout_id=1, attendance=100,
+                    start="2027-01-10T23:30", end="2027-01-11T01:00",
+                    setup=30, teardown=30, weeks=1, needs={})
+        e = self.call("/api/events", body)
+        e = self.call(f"/api/events/{e['id']}", {**body, "title": "Renamed"})
+        self.assertEqual((e["start"], e["end"]), (body["start"], body["end"]))
+        self.assertEqual((app.load(self.c, e["id"])["start"], app.load(self.c, e["id"])["end"]),
+                         (body["start"], body["end"]))
+
     def test_ics_uses_utc_and_checks_owner(self):
         self.approve(self.make(weeks=2))
         text = self.call("/api/ics", {})["ics"]

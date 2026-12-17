@@ -112,8 +112,12 @@ def core(c, method, path, body, user):
         if not (mine or staff): raise Bad("Not your event", 403)
         if act == "check":
             found = rules.clashes(c, e)
-            return {"clashes": found, "slots": rules.next_slots(c, e) if found else [],
-                    "spaces": rules.alternatives(c, e) if found else []}
+            # Preview only: unconfirmed requests can overlap, but they do not reserve.
+            potential = [msg for msg in rules.clashes(c, e, user) if msg not in found]
+            has_clashes = bool(found or potential)
+            return {"clashes": found, "potential_clashes": potential,
+                    "slots": rules.next_slots(c, e, viewer=user) if has_clashes else [],
+                    "spaces": rules.alternatives(c, e, viewer=user) if has_clashes else []}
         if act == "announce":
             if not staff: raise Bad("Your role cannot do this", 403)
             space = c.execute("select s.name from spaces s join layouts l on s.id=space_id where l.id=?", (e["layout_id"],)).fetchone()[0]
